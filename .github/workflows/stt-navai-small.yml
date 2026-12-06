@@ -50,7 +50,7 @@ jobs:
       - name: Tekshiruv va tezlik (4 vCPU, faqat protsessor)
         run: |
           B=/tmp/wcpp/build/bin
-          ffmpeg -loglevel error -y -i /tmp/wcpp/samples/jfk.wav -t 3 -ar 16000 -ac 1 /tmp/s3.wav
+          python3 -c "import wave; r=wave.open('/tmp/wcpp/samples/jfk.wav'); w=wave.open('/tmp/s3.wav','wb'); w.setparams(r.getparams()); w.writeframes(r.readframes(r.getframerate()*3)); w.close()"
           t() { local s=$(date +%s%N); "$@" > /tmp/o.txt 2>/tmp/e.txt || { tail -20 /tmp/e.txt; exit 1; }; local e=$(date +%s%N); echo "$(( (e - s) / 1000000 )) ms — $(tr -d '\n' < /tmp/o.txt | head -c 120)"; }
           echo "== 3 s audio"
           echo -n "RubaiSTT medium, beam 5: "; t $B/whisper-cli -m /tmp/rubai/ggml-rubaistt-medium-q5_0.bin -l uz -bs 5 -t 4 -nt -f /tmp/s3.wav
