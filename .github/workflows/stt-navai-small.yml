@@ -1,0 +1,84 @@
+name: O'zbekcha yengil nutq modeli (NavAI small → whisper.cpp)
+
+# Kuchsiz kompyuterlar uchun diktovka modeli: navai-uz/whisper-small-uzbek (Apache-2.0) whisper.cpp formatiga
+# o'tkaziladi, q5_1 ga siqiladi, tekshiriladi va «stt-uz-small-v1» relizi sifatida chiqariladi.
+# Yon-yoniga tezlik o'lchovi: shu serverda (4 vCPU) RubaiSTT medium bilan solishtiriladi.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/stt-navai-small.yml"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Asboblar (whisper.cpp, PyTorch CPU)
+        run: |
+          python -m pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --quiet "transformers>=4.40" safetensors numpy huggingface_hub
+          git clone --depth 1 https://github.com/ggml-org/whisper.cpp /tmp/wcpp
+          git clone --depth 1 https://github.com/openai/whisper /tmp/whisper
+          cmake -S /tmp/wcpp -B /tmp/wcpp/build -DCMAKE_BUILD_TYPE=Release -DWHISPER_SDL2=OFF -DGGML_NATIVE=OFF
+          cmake --build /tmp/wcpp/build -j 4 --config Release
+          ls /tmp/wcpp/build/bin
+
+      - name: Model (Hugging Face)
+        run: |
+          python -c "from huggingface_hub import snapshot_download as d; d('navai-uz/whisper-small-uzbek', local_dir='/tmp/navai')"
+          python -c "from huggingface_hub import hf_hub_download as d; d('azimxxm/rubaistt-v2-medium-ggml', 'ggml-rubaistt-medium-q5_0.bin', local_dir='/tmp/rubai')"
+          ls -la /tmp/navai /tmp/rubai
+
+      - name: whisper.cpp formatiga o'tkazish va q5_1 ga siqish
+        run: |
+          mkdir -p out
+          python /tmp/wcpp/models/convert-h5-to-ggml.py /tmp/navai /tmp/whisper out
+          ls -la out
+          /tmp/wcpp/build/bin/whisper-quantize out/ggml-model.bin out/ggml-navai-small-uz-q5_1.bin q5_1
+          rm out/ggml-model.bin
+          cp /tmp/navai/NOTICE out/NOTICE-navai.txt
+          cp /tmp/navai/LICENSE out/LICENSE-navai.txt
+          sha256sum out/ggml-navai-small-uz-q5_1.bin | tee out/SHA256.txt
+          stat -c '%s %n' out/ggml-navai-small-uz-q5_1.bin
+
+      - name: Tekshiruv va tezlik (4 vCPU, faqat protsessor)
+        run: |
+          B=/tmp/wcpp/build/bin
+          ffmpeg -loglevel error -y -i /tmp/wcpp/samples/jfk.wav -t 3 -ar 16000 -ac 1 /tmp/s3.wav
+          t() { local s=$(date +%s%N); "$@" > /tmp/o.txt 2>/tmp/e.txt || { tail -20 /tmp/e.txt; exit 1; }; local e=$(date +%s%N); echo "$(( (e - s) / 1000000 )) ms — $(tr -d '\n' < /tmp/o.txt | head -c 120)"; }
+          echo "== 3 s audio"
+          echo -n "RubaiSTT medium, beam 5: "; t $B/whisper-cli -m /tmp/rubai/ggml-rubaistt-medium-q5_0.bin -l uz -bs 5 -t 4 -nt -f /tmp/s3.wav
+          echo -n "NavAI small, beam 5:     "; t $B/whisper-cli -m out/ggml-navai-small-uz-q5_1.bin -l uz -bs 5 -t 4 -nt -f /tmp/s3.wav
+          echo -n "NavAI small, beam 1:     "; t $B/whisper-cli -m out/ggml-navai-small-uz-q5_1.bin -l uz -bs 1 -t 4 -nt -f /tmp/s3.wav
+          echo "== 11 s audio"
+          echo -n "RubaiSTT medium, beam 5: "; t $B/whisper-cli -m /tmp/rubai/ggml-rubaistt-medium-q5_0.bin -l uz -bs 5 -t 4 -nt -f /tmp/wcpp/samples/jfk.wav
+          echo -n "NavAI small, beam 1:     "; t $B/whisper-cli -m out/ggml-navai-small-uz-q5_1.bin -l uz -bs 1 -t 4 -nt -f /tmp/wcpp/samples/jfk.wav
+
+      - name: Reliz
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SHA=$(cut -d' ' -f1 out/SHA256.txt)
+          SIZE=$(stat -c '%s' out/ggml-navai-small-uz-q5_1.bin)
+          cat > /tmp/notes.md <<EOF
+          Kuchsiz kompyuterlar uchun o'zbekcha diktovka modeli (whisper.cpp formati, q5_1).
+
+          Manba: [navai-uz/whisper-small-uzbek](https://huggingface.co/navai-uz/whisper-small-uzbek) — Apache-2.0, Copyright 2026 NavAI. Asl og'irliklar whisper.cpp formatiga o'tkazilgan va q5_1 ga siqilgan, boshqa o'zgartirish yo'q.
+          Bazaviy model: OpenAI Whisper small (MIT). O'quv ma'lumotlari va talab qilingan atributsiyalar: NOTICE-navai.txt.
+          "Our product uses ISSAI and TUIT Uzbek Speech Corpus, which is available under a Creative Commons Attribution 4.0 International License."
+
+          Hajmi: ${SIZE} bayt · SHA-256: ${SHA}
+          EOF
+          sed -i 's/^          //' /tmp/notes.md
+          if gh release view stt-uz-small-v1 >/dev/null 2>&1; then
+            gh release upload stt-uz-small-v1 out/ggml-navai-small-uz-q5_1.bin out/NOTICE-navai.txt out/LICENSE-navai.txt out/SHA256.txt --clobber
+            gh release edit stt-uz-small-v1 --notes-file /tmp/notes.md
+          else
+            gh release create stt-uz-small-v1 out/ggml-navai-small-uz-q5_1.bin out/NOTICE-navai.txt out/LICENSE-navai.txt out/SHA256.txt --title "O'zbekcha yengil nutq modeli (NavAI small, q5_1)" --notes-file /tmp/notes.md
+          fi
