@@ -1,0 +1,58 @@
+name: Diktovka tezligi va aniqligi (audio_ctx sinovi)
+
+# Kodlovchi oynasini (audio_ctx) gap uzunligiga moslab qisqartirsa tezlik va aniqlik qanday o'zgarishini
+# FLEURS o'zbekcha yozuvlarida o'lchaydi. whisper-server orqali — Momiq ilovasidagi kabi so'rov bilan.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/stt-tezlik-sinov.yml", "scripts/stt_bench.py"]
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: whisper.cpp
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/whisper.cpp /tmp/wcpp
+          cmake -S /tmp/wcpp -B /tmp/wcpp/build -DCMAKE_BUILD_TYPE=Release -DWHISPER_SDL2=OFF -DGGML_NATIVE=OFF
+          cmake --build /tmp/wcpp/build -j 4 --config Release --target whisper-server
+          ls /tmp/wcpp/build/bin
+          python -m pip install --quiet jiwer huggingface_hub
+          lscpu | grep -E "Model name|^CPU\(s\)|Thread|Core"
+
+      - name: Modellar va FLEURS uz (dev)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/m && gh release download stt-uz-small-v1 -p 'ggml-navai-small-uz-q5_1.bin' -D /tmp/m
+          python -c "from huggingface_hub import hf_hub_download as d; d('azimxxm/rubaistt-v2-medium-ggml', 'ggml-rubaistt-medium-q5_0.bin', local_dir='/tmp/m')"
+          python -c "
+          from huggingface_hub import hf_hub_download as d
+          d('google/fleurs', 'data/uz_uz/dev.tsv', repo_type='dataset', local_dir='/tmp/fl')
+          d('google/fleurs', 'data/uz_uz/audio/dev.tar.gz', repo_type='dataset', local_dir='/tmp/fl')"
+          mkdir -p /tmp/fl/wav && tar -xzf /tmp/fl/data/uz_uz/audio/dev.tar.gz -C /tmp/fl/wav
+          W=$(dirname "$(find /tmp/fl/wav -name '*.wav' | head -1)"); echo "W=$W" >> $GITHUB_ENV
+          ls "$W" | wc -l; ls -la /tmp/m
+
+      - name: NavAI small (kuchsiz kompyuter), 4 oqim
+        run: python scripts/stt_bench.py /tmp/wcpp/build/bin/whisper-server /tmp/m/ggml-navai-small-uz-q5_1.bin "$W" /tmp/fl/data/uz_uz/dev.tsv /tmp/navai4.txt
+
+      - name: NavAI small, 2 oqim (faqat jismoniy yadrolar)
+        env: { THREADS: "2", VARIANTS: "0,2", N_SHORT: "20", N_MID: "0" }
+        run: python scripts/stt_bench.py /tmp/wcpp/build/bin/whisper-server /tmp/m/ggml-navai-small-uz-q5_1.bin "$W" /tmp/fl/data/uz_uz/dev.tsv /tmp/navai2.txt
+
+      - name: RubaiSTT medium (kuchli kompyuter), beam 5
+        env: { BEAM: "5", VARIANTS: "0,2", N_SHORT: "20", N_MID: "10" }
+        run: python scripts/stt_bench.py /tmp/wcpp/build/bin/whisper-server /tmp/m/ggml-rubaistt-medium-q5_0.bin "$W" /tmp/fl/data/uz_uz/dev.tsv /tmp/rubai.txt
+
+      - name: Natija
+        if: always()
+        run: |
+          for f in /tmp/navai4.txt /tmp/navai2.txt /tmp/rubai.txt; do echo "=== $f"; cat $f 2>/dev/null; done | tee -a $GITHUB_STEP_SUMMARY
